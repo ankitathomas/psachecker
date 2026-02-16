@@ -3,8 +3,10 @@ package admission
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 
+	"github.com/ankitathomas/psachecker/pkg/podspecextractor"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -17,10 +19,12 @@ import (
 	psadmissionapi "k8s.io/pod-security-admission/admission/api"
 	psapi "k8s.io/pod-security-admission/api"
 	"k8s.io/pod-security-admission/policy"
+
+	operatorsv1alpha1 "github.com/operator-framework/api/pkg/operators/v1alpha1"
 )
 
 type ParallelAdmission struct {
-	podSpecExtractor psadmission.PodSpecExtractor
+	podSpecExtractor podspecextractor.MultiSpecExtractor
 
 	privileged *psadmission.Admission
 	baseline   *psadmission.Admission
@@ -73,15 +77,23 @@ func (r *ParallelAdmissionResult) MostRestrictivePolicy() psapi.Level {
 }
 
 func NewParallelAdmission(kubeClient kubernetes.Interface) (*ParallelAdmission, error) {
-	evaluator, err := policy.NewEvaluator(policy.DefaultChecks()) // TODO: allow experimental checks by a flag
+	serverVersion, err := kubeClient.Discovery().ServerVersion()
+	emulatedVersion := psapi.MajorMinorVersion(4, 21)
+	if err == nil {
+		serverMajor, errMajor := strconv.Atoi(serverVersion.EmulationMajor)
+		serverMinor, errMinor := strconv.Atoi(serverVersion.EmulationMinor)
+		if errMajor == nil && errMinor == nil {
+			emulatedVersion = psapi.MajorMinorVersion(serverMajor, serverMinor) // best effort. log version parsing errors?
+		}
+	}
+	evaluator, err := policy.NewEvaluator(policy.DefaultChecks(), &emulatedVersion) // TODO: allow experimental checks by a flag
 	if err != nil {
 		return nil, err
 	}
 
 	podLister := psadmission.PodListerFromClient(kubeClient) // only used while validating pods in an NS
 
-	podSpecExtractor := psadmission.DefaultPodSpecExtractor{}
-
+	podSpecExtractor := podspecextractor.NewMultiSpecExtractor()
 	// TODO: NamespaceGetter is currently only used to get the policies of the NS
 	//       during a given Pod/pod controller evaluation. We do not want the NS
 	//       policies to interfere with the admission that we are going to be testing
@@ -141,51 +153,55 @@ func (a *ParallelAdmission) ValidateResources(ctx context.Context, localResource
 			resource, _ = meta.UnsafeGuessKindToResource(resInfo.Object.GetObjectKind().GroupVersionKind())
 		}
 
-		objMeta := resInfo.Object.(metav1.ObjectMetaAccessor).GetObjectMeta()
-		if localResources && len(objMeta.GetNamespace()) == 0 {
-			if defaultNamespace == nil {
-				return nil, fmt.Errorf("\"%s/%s\" is missing namespace in its definition", resInfo.Object.GetObjectKind().GroupVersionKind().Kind, objMeta.GetName())
-			}
-
-			// the resource.Builder DefaultNamespace() won't default namespaces unless Latest() is set but
-			// Latest() would attempt to retrieve the data from server (and would panic() on missing RestMapping)
-			// so let's just do this
-			objMeta.SetNamespace(*defaultNamespace)
-		}
-
-		objNS, objName := objMeta.GetNamespace(), objMeta.GetName()
-		objKind := resInfo.Object.GetObjectKind()
-		key := AdmissionResultsKey{
-			GVK:       objKind.GroupVersionKind(),
-			Namespace: objNS,
-			Name:      objName,
-		}
-
 		// The admission only returns warnings and audit logs for pod controllers
 		// so we need to pretend a pod is being validate in order to ensure enforcement
 		var validatedObject runtime.Object
 		if a.podSpecExtractor.HasPodSpec(resource.GroupResource()) {
-			objMeta, spec, err := a.podSpecExtractor.ExtractPodSpec(resInfo.Object)
+			podSpecs, err := a.podSpecExtractor.ExtractPodSpecs(resInfo.Object)
 			if err != nil {
 				return nil, fmt.Errorf("error extracting pod spec: %w", err)
 			}
 
-			validatedObject = &corev1.Pod{
-				ObjectMeta: *objMeta,
-				Spec:       *spec,
+			objMeta := resInfo.Object.(metav1.ObjectMetaAccessor).GetObjectMeta()
+			if localResources && len(objMeta.GetNamespace()) == 0 {
+				objMeta.SetNamespace("openshift-operators")
 			}
 
-			resource = corev1.SchemeGroupVersion.WithResource("pods")
-		}
+			objNS, objName := objMeta.GetNamespace(), objMeta.GetName()
+			objKind := resInfo.Object.GetObjectKind()
 
-		results[key] = a.Validate(ctx, &psapi.AttributesRecord{
-			Namespace: objNS,
-			Name:      objName,
-			Resource:  resource,
-			Operation: admissionv1.Create,
-			Object:    validatedObject,
-			Username:  "", // TODO: do we need this? What's it for anyway?
-		})
+			key := AdmissionResultsKey{
+				GVK:       objKind.GroupVersionKind(),
+				Namespace: objNS,
+				Name:      objName,
+			}
+
+			for _, podSpec := range podSpecs {
+				validatedObject = &corev1.Pod{
+					ObjectMeta: *podSpec.ObjectMeta,
+					Spec:       *podSpec.PodSpec,
+				}
+
+				resource = corev1.SchemeGroupVersion.WithResource("pods")
+
+				if resource.GroupResource() == operatorsv1alpha1.Resource("clusterserviceversions") {
+					key = AdmissionResultsKey{
+						GVK:       objKind.GroupVersionKind(),
+						Namespace: objNS,
+						Name:      objName + "." + podSpec.GetObjectMeta().GetName(),
+					}
+				}
+
+				results[key] = a.Validate(ctx, &psapi.AttributesRecord{
+					Namespace: objNS,
+					Name:      objName,
+					Resource:  resource,
+					Operation: admissionv1.Create,
+					Object:    validatedObject,
+					Username:  "", // Not checking for exempt users/groups on PSA cluster config, these shouldn't be hardcoded into pods.
+				})
+			}
+		}
 	}
 	return results, nil
 }
@@ -234,7 +250,7 @@ func setupAdmission(
 	nsGetter psadmission.NamespaceGetter,
 	podLister psadmission.PodLister,
 	evaluator policy.Evaluator,
-	podSpecExtractor psadmission.PodSpecExtractor,
+	podSpecExtractor podspecextractor.MultiSpecExtractor,
 	admissionLevel psapi.Level,
 ) (*psadmission.Admission, error) {
 

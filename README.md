@@ -1,30 +1,19 @@
-# What this does
+Based on https://github.com/stlaz/psachecker, the psachecker checks local or on-cluster workloads to evaluate the most restrictive PSA level for a set of manifests or a namespace to enable all their workloads to run unimpeded. 
 
-The psachecker is a tool that allows you to assess a workload/all workloads in a namespace
-and based on their security requirements decide what should be the lowest possible PodSecurity
-privilege level that would still keep them running.
+### Building
 
-## Compiling and usage
-
-To compile the binary, run `make build` in the repo namespace. You can then install it to
-your $GOBIN by running `make install` or use it directly as `./kubectl-psachecker`
+You can compile from source by running `make build` to the root of the repository, or `make install` to install the `psachecker` binary to `$GOBIN`
 
 ### Usage
 
-`./kubectl-psachecker inspect-workloads -f <workload_manifest_paht> [-f <workload_manifest_path> ...] [opts]`
+#### inspect-workloads
+The `inspect-workloads` subcommand checks one or more manifests for their most restrictive supported PSA level. The command also supports the `-R` flag to recursively check all manifests in a directory.
 
-Returns the restrictive level for workloads present in the files specified by the `-f` flag (can be set multiple times).
+`./kubectl-psachecker inspect-workloads -f <workload_manifest_path> [-f <workload_manifest_path> ...] [opts]`
+
+PodSpecTemplates on all resources, including ClusterServiceVersions are checked.
+
+#### inspect-cluster
+The inspect-cluster subcommand checks the most restrictive supported PSA level for one or all namespaces on the cluster
 
 `./kubectl-psachecker inspect-cluster [-n namespace] [--updates-only]`
-
-Returns the restrictive level for [the selected namespace or] all namespaces in the cluster.
-
-## The state of this repository
-
-This is an experimental repository. Bug reports and feature requests are appreciated.
-
-## TODO
-- allow setting/discovering the current cluster PSa configuration
-- assess the whole cluster in order to decide the default config
-    - allow setting desired config levels and then assess which namespaces would have to set
-      less restrictive labels in order for the current workloads to still run

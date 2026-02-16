@@ -13,7 +13,7 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	psapi "k8s.io/pod-security-admission/api"
 
-	"github.com/stlaz/psachecker/pkg/admission"
+	"github.com/ankitathomas/psachecker/pkg/admission"
 )
 
 type ClusterInspectOptions struct {

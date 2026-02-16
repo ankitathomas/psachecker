@@ -3,13 +3,16 @@ package workloadinspect
 import (
 	"context"
 	"fmt"
+	"regexp"
 
+	"github.com/ankitathomas/psachecker/pkg/admission"
 	"github.com/spf13/cobra"
-	"github.com/stlaz/psachecker/pkg/admission"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -18,6 +21,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	psapi "k8s.io/pod-security-admission/api"
+
+	operatorsv1alpha1 "github.com/operator-framework/api/pkg/operators/v1alpha1"
 )
 
 var (
@@ -28,6 +33,9 @@ func init() {
 	utilruntime.Must(corev1.AddToScheme(scheme))
 	utilruntime.Must(appsv1.AddToScheme(scheme))
 	utilruntime.Must(batchv1.AddToScheme(scheme))
+	utilruntime.Must(rbacv1.AddToScheme(scheme))
+	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))	
+	utilruntime.Must(operatorsv1alpha1.AddToScheme(scheme))
 }
 
 type WorkloadInspectOptions struct {
@@ -79,13 +87,16 @@ func (o *WorkloadInspectOptions) Complete(cmd *cobra.Command, args []string, cli
 			corev1.SchemeGroupVersion,
 			appsv1.SchemeGroupVersion,
 			batchv1.SchemeGroupVersion,
-		)
+			operatorsv1alpha1.SchemeGroupVersion,
+			rbacv1.SchemeGroupVersion,
+			apiextensionsv1.SchemeGroupVersion,
+		).ContinueOnError()
 
 	// make the builder accept files if provided, otherwise expect resourceType and name
 	if files := o.filenameOptions.Filenames; len(files) > 0 {
 		o.builder = o.builder.
 			Local().
-			FilenameParam(false, o.filenameOptions)
+			FilenameParam(false, o.filenameOptions).TransformRequests()
 
 		o.isLocal = true
 	} else {
@@ -125,7 +136,14 @@ func (opts *WorkloadInspectOptions) Run(ctx context.Context) (*admission.Ordered
 
 	var nsAggregatedResults map[string]psapi.Level
 
-	res := opts.builder.Do()
+	res := opts.builder.Do().IgnoreErrors(func (err error) bool {
+		skip, err2 := regexp.Match(`no kind .* is registered for version .* in scheme .*`, []byte(err.Error()))
+		if err2 == nil && skip {
+			return true
+		}
+		skip, err2 = regexp.Match(`Object 'apiVersion' is missing in '{\"kind\":\"ClusterRole\".*`, []byte(err.Error()))
+		return err2 == nil && skip
+	})
 
 	infos, err := res.Infos()
 	if err != nil {

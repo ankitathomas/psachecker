@@ -9,8 +9,8 @@ import (
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/component-base/cli"
 
-	"github.com/stlaz/psachecker/pkg/clusterinspect"
-	"github.com/stlaz/psachecker/pkg/workloadinspect"
+	"github.com/ankitathomas/psachecker/pkg/clusterinspect"
+	"github.com/ankitathomas/psachecker/pkg/workloadinspect"
 )
 
 func main() {
